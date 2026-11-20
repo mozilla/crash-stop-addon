@@ -28,6 +28,24 @@ def test_get_useful_bids():
     assert dc.get_useful_bids(buildhub_bids, socorro_bids) == expected
 
 
+@pytest.mark.parametrize(
+    'chan, versions, expected',
+    [
+        # "null" (from CI emulators) must not win over a real version
+        ('nightly', [('null', 4), ('162.0a1', 2)], '162.0a1'),
+        ('nightly', [('null', 5)], None),
+        ('nightly', [('155.0.1-default', 9), ('155.0.1', 3)], '155.0.1'),
+        ('beta', [('158.0-pira.4', 9), ('158.0b3', 3)], '158.0b3'),
+        ('release', [('null', 500), ('158.0.2', 300)], '158.0.2'),
+        ('release', [('158.0', 100)], None),
+        ('release', [('158.0', 200)], '158.0'),
+    ],
+)
+def test_get_fenix_version(chan, versions, expected):
+    versions = [{'term': t, 'count': c} for t, c in versions]
+    assert dc.get_fenix_version(chan, versions) == expected
+
+
 @pytest.mark.integration
 @patch('libmozdata.socorro.SuperSearch', MySuperSearch)
 def test_filter_buildids(get_result):

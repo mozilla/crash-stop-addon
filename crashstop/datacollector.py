@@ -5,11 +5,37 @@
 from datetime import datetime, timezone
 from dateutil.relativedelta import relativedelta
 import functools
+import re
 from libmozdata import hgmozilla, socorro, utils as lmdutils
 from libmozdata.connection import Query
 from . import config, utils
 from .connections import close_connection
 from .logger import logger
+
+# Some crashes have a bogus version: e.g. "null" (sent by some CI emulators)
+# or a suffixed version from a fork/custom build (e.g. "155.0.1-default").
+FENIX_VERSION_PAT = re.compile(r'[0-9]+\.[0-9]+(\.[0-9]+)?([ab][0-9]+)?')
+
+
+def get_fenix_version(chan, versions):
+    """Get the most relevant version for a Fenix buildid.
+
+       Args:
+           chan (str): the release channel
+           versions (list): the version facets [{'term': ..., 'count': ...}, ...]
+       Returns:
+           str: the most frequent valid version or None
+    """
+    versions = [v for v in versions if FENIX_VERSION_PAT.fullmatch(v['term'])]
+    if not versions:
+        return None
+    relevant = max(versions, key=lambda x: x['count'])
+    # Workaround to remove "noise" in release channel.
+    # Anyway all this stuff will be removed once we have
+    # build data on buildhub.
+    if chan != 'release' or relevant['count'] >= 200:
+        return relevant['term']
+    return None
 
 
 def get_fenix_buildids(channels):
@@ -38,13 +64,8 @@ def get_fenix_buildids(channels):
         info = {}
         for facets in json['facets']['build_id']:
             bid = facets['term']
-            versions = facets['facets']['version']
-            relevant = max(versions, key=lambda x: x['count'])
-            # Workaround to remove "noise" in release channel.
-            # Anyway all this stuff will be removed once we have
-            # build data on buildhub.
-            if chan != 'release' or relevant['count'] >= 200:
-                version = relevant['term']
+            version = get_fenix_version(chan, facets['facets']['version'])
+            if version:
                 info[str(bid)] = version
 
         info = sorted(info.items())
