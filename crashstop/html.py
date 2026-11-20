@@ -13,6 +13,9 @@ def sumup():
     hgurls = request.args.getlist('h')
     addon_version = request.args.get('v', '')
     extra = dict(request.args)
+    release_channels = request.args.getlist('release_channel')
+    if len(release_channels) > 1:
+        extra['release_channel'] = release_channels
     for x in 'shv':
         if x in extra:
             del extra[x]

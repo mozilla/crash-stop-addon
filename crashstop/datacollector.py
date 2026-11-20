@@ -2,10 +2,12 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this file,
 # You can obtain one at http://mozilla.org/MPL/2.0/.
 
+from collections import defaultdict
 from datetime import datetime, timezone
 from dateutil.relativedelta import relativedelta
 import functools
 import re
+from threading import Lock
 from libmozdata import hgmozilla, socorro, utils as lmdutils
 from libmozdata.connection import Query
 from . import config, utils
@@ -249,11 +251,11 @@ def filter_signatures_data(limit, product, platforms, sgn, bids_chan, json, data
             )
 
 
-def get_sgns_data_helper(
-    data, platforms, signatures, bids_chan, extra, search_date, product, channel=None
+def get_sgns_data_queries(
+    data, platforms, signatures, bids_chan, extra, search_date, product, lock,
+    *, channel=None, version=None,
 ):
-    """Get the data from Socorro and collect the stats.
-    """
+    """Build the Socorro queries that collect stats for a batch of build IDs."""
     limit = 80
     base_params = {
         'build_id': [utils.get_buildid(bid) for bid in bids_chan.keys()],
@@ -271,26 +273,35 @@ def get_sgns_data_helper(
     }
 
     if channel:
-        base_params['release_channel'] = (
-            ['beta', 'aurora'] if channel == 'beta' else channel
-        )
+        requested = extra.get('release_channel') if product == 'Fenix' else None
+        release_channels = utils.get_release_channel_filter(channel, requested)
+        if not release_channels:
+            return []
+        base_params['release_channel'] = release_channels
+    if version is not None:
+        base_params['version'] = version
 
     utils.update_params(base_params, extra)
-    queries = []
 
+    def handler(signature, json, data):
+        # Different batches can update the same signature and channel.
+        with lock:
+            filter_signatures_data(
+                limit, product, platforms, signature, bids_chan, json, data
+            )
+
+    queries = []
     for signature in signatures:
         params = base_params.copy()
         params['signature'] = '=' + signature
-        hdler = functools.partial(
-            filter_signatures_data, limit, product, platforms, signature, bids_chan
-        )
+        hdler = functools.partial(handler, signature)
         queries.append(
             Query(
                 socorro.SuperSearch.URL, params=params, handler=hdler, handlerdata=data
             )
         )
 
-    return socorro.SuperSearch(queries=queries)
+    return queries
 
 
 def get_sgns_data_structure(signatures, products, channels, allbids):
@@ -353,21 +364,26 @@ def get_sgns_data(channels, versions, platforms, signatures, extra, products, to
     min_date = max(min_buildid, lmdutils.get_date_ymd('today') - relativedelta(months=6))
     search_date = socorro.SuperSearch.get_search_date(min_date)
     data = get_sgns_data_structure(signatures, products, channels, allbids)
+    queries_by_product = defaultdict(list)
+    lock = Lock()
 
-    # if a buildid is unique then it's unique for its product too.
-    # So we've only N queries
+    # Batch build IDs that are unique within each product.
     for prod, bids in unique.items():
-        towait.append(
-            get_sgns_data_helper(
-                data, platforms, signatures, bids, extra, search_date, prod
+        if prod == 'Fenix' or not bids:
+            continue
+        queries_by_product[prod].extend(
+            get_sgns_data_queries(
+                data, platforms, signatures, bids, extra, search_date, prod, lock
             )
         )
 
     # handle the leftovers: normally they should be pretty rare
     # we've them when they're not unique within the same product (e.g. a nightly and a beta have the same buildid)
     for bid, prod, chan, fake in leftovers:
-        towait.append(
-            get_sgns_data_helper(
+        if prod == 'Fenix':
+            continue
+        queries_by_product[prod].extend(
+            get_sgns_data_queries(
                 data,
                 platforms,
                 signatures,
@@ -375,9 +391,27 @@ def get_sgns_data(channels, versions, platforms, signatures, extra, products, to
                 extra,
                 search_date,
                 prod,
+                lock,
                 channel=fake,
             )
         )
+
+    # Use the same channel and version as each Fenix build's Socorro link.
+    for chan, builds in versions.get('Fenix', {}).items():
+        bids_by_version = defaultdict(dict)
+        for bid, version, _, _ in builds:
+            bids_by_version[version][bid] = chan
+        for version, bids in bids_by_version.items():
+            queries_by_product['Fenix'].extend(
+                get_sgns_data_queries(
+                    data, platforms, signatures, bids, extra, search_date, 'Fenix', lock,
+                    channel=chan, version=version,
+                )
+            )
+
+    for queries in queries_by_product.values():
+        if queries:
+            towait.append(socorro.SuperSearch(queries=queries))
 
     return data
 

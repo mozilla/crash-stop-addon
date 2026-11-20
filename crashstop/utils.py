@@ -106,6 +106,18 @@ def update_params(params, extra):
     return added
 
 
+def get_release_channel_filter(channel, requested=None):
+    """Intersect a table channel with the requested Socorro channel terms."""
+    channels = ['beta', 'aurora'] if channel == 'beta' else [channel]
+    if requested:
+        terms = {requested} if isinstance(requested, str) else set(requested)
+        if '!__null__' not in terms:
+            # Socorro ORs the positive matches with the negated group of matches.
+            excluded = {term[1:] for term in terms if term.startswith('!')}
+            channels = [c for c in channels if c in terms or (excluded and c not in excluded)]
+    return channels[0] if len(channels) == 1 else channels
+
+
 def is_java(signatures):
     for sgn in signatures:
         if not sgn.endswith('.java)') and not sgn.endswith('(Native Method)') and KOTLIN_PAT.match(sgn) is None:

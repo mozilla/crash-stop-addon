@@ -2,6 +2,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this file,
 # You can obtain one at http://mozilla.org/MPL/2.0/.
 
+from crashstop import app
 from markupsafe import escape
 from urllib.parse import quote as urlencode
 import pytest
@@ -35,6 +36,13 @@ def test_robots(client):
     assert res.status_code == 200
     assert res.mimetype == 'text/plain'
     assert b'Disallow: /' in res.data
+
+
+@patch('crashstop.cache.get_sumup', return_value=({}, {}, False))
+def test_sumup_forwards_repeated_release_channels(get_sumup):
+    response = app.test_client().get('/sumup.html?s=example&release_channel=nightly&release_channel=beta')
+    assert response.status_code == 200
+    get_sumup.assert_called_once_with([], ['example'], {'release_channel': ['nightly', 'beta']})
 
 
 @pytest.mark.integration

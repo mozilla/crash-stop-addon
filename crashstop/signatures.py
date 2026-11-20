@@ -83,6 +83,12 @@ def _get_for_urls_sgns(hg_urls, signatures, extra, connections):
     dates = {}
     channels = config.get_channels()
     all_versions = get_all_versions(products, channels)
+    # Older snapshots can still contain invalid Fenix versions until refreshed.
+    if 'Fenix' in all_versions:
+        all_versions['Fenix'] = {
+            chan: [build for build in builds if dc.FENIX_VERSION_PAT.fullmatch(build[1] or '')]
+            for chan, builds in all_versions['Fenix'].items()
+        }
     platforms = init_platforms(signatures, channels, products)
     sgns_data = dc.get_sgns_data(
         channels, all_versions, platforms, signatures, extra, products, connections
@@ -184,7 +190,12 @@ def prepare_bug_for_html(data, extra={}):
             # (e.g. in nightly) so we use a list(set(...))
             vers = list(sorted(set(all_versions_pc.values())))
 
-            params['release_channel'] = ['beta', 'aurora'] if chan == 'beta' else chan
+            requested = extra.get('release_channel') if prod == 'Fenix' else None
+            release_channels = utils.get_release_channel_filter(chan, requested)
+            if not release_channels:
+                continue
+            params['release_channel'] = release_channels
+            has_extra = has_extra or bool(requested and j)
             for sgn, info in j.items():
                 buildids = info['buildids']
                 if not buildids:

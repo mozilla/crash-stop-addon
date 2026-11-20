@@ -2,12 +2,12 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this file,
 # You can obtain one at http://mozilla.org/MPL/2.0/.
 
-from crashstop import buildhub
+from crashstop import buildhub, datacollector
 import functools
 import json
 import os.path
 import pytest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from .common import dumpjson
 
 
@@ -54,6 +54,44 @@ def test_make_request_fail():
 def test_make_request(create_buildhub_data):
     d = buildhub.get_raw()
     assert d == MyResponse(False).json()
+
+
+def test_fenix_crash_query_keeps_channel_when_shared_build_loses_its_version(monkeypatch):
+    bid = '20261118000000'
+    versions_by_channel = {'nightly': 'null', 'beta': '162.0b3'}
+    crash_queries = []
+
+    def supersearch(*, queries):
+        for query in queries:
+            if query.params['_aggs.build_id'] != 'version':
+                crash_queries.append(query.params)
+                continue
+
+            version = versions_by_channel.get(query.params['release_channel'])
+            builds = [] if version is None else [{
+                'term': bid,
+                'facets': {'version': [{'term': version, 'count': 250}]},
+            }]
+            query.handler({'facets': {'build_id': builds}}, query.handlerdata)
+        return Mock()
+
+    monkeypatch.setattr(
+        datacollector.socorro, 'SuperSearch', Mock(side_effect=supersearch, URL='mock')
+    )
+    monkeypatch.setattr(buildhub, 'get_info_release_rc', lambda _: {})
+    monkeypatch.setattr(datacollector, 'filter_buildids', lambda *_: None)
+
+    versions = buildhub.get_info({'aggregations': {'products': {'buckets': []}}})
+    assert 'nightly' not in versions['Fenix']
+    buildhub.get_bid_as_date(versions)
+    datacollector.get_sgns_data(
+        ['beta'], {'Fenix': versions['Fenix']}, {}, ['test signature'], {}, ['Fenix'], []
+    )
+
+    assert len(crash_queries) == 1
+    assert crash_queries[0]['build_id'] == [bid]
+    assert crash_queries[0]['release_channel'] == ['beta', 'aurora']
+    assert crash_queries[0]['version'] == '162.0b3'
 
 
 @pytest.mark.integration
