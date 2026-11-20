@@ -6,10 +6,10 @@ RUN openssl req \
     -x509 -days 365 -out server.crt \
     -subj "/C=FR/ST=Paris/L=Paris/O=Crash-Stop/OU=Crash/CN=crash-stop.org"
 
-FROM python:3.14-slim
+FROM python:3.15-slim
 
 # Bring in the uv binary (https://docs.astral.sh/uv/guides/integration/docker/).
-COPY --from=ghcr.io/astral-sh/uv:0.13.3 /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.9 /uv /uvx /bin/
 
 ENV DATABASE_URL=postgresql://crash:stop@postgres:5432/crashstop
 ENV MEMCACHEDCLOUD_SERVERS=memcached:11211
