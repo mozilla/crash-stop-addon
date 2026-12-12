@@ -2,12 +2,13 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this file,
 # You can obtain one at http://mozilla.org/MPL/2.0/.
 
+from bmemcached.exceptions import AuthenticationNotSupported, MemcachedException
 from concurrent.futures import ThreadPoolExecutor
 from crashstop import cache
 import pytest
 import threading
 import time
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from .hg import MyRevision
 from .supersearch import MySuperSearch
 from .test_signatures import get_all_versions
@@ -72,15 +73,23 @@ class FakeMemcached:
 @pytest.fixture
 def memcached(monkeypatch):
     fake = FakeMemcached()
-    monkeypatch.setattr(cache, '_CLIENT', cache.OneThreadClient(fake))
-    yield fake
-    for event in fake.stuck.values():
-        event.set()
+    client = cache.OneThreadClient(fake)
+    monkeypatch.setattr(cache, '_CLIENT', client)
+    try:
+        yield fake
+    finally:
+        for event in fake.stuck.values():
+            event.set()
+        client._executor.shutdown()
+
+
+def drain_cache(client):
+    client._executor.submit(lambda: None).result(timeout=5)
 
 
 def contents(memcached):
     """Wait for queued cache work before inspecting stored entries."""
-    cache.get_client()._executor.submit(lambda: None).result()
+    drain_cache(cache.get_client())
     return memcached.data
 
 
@@ -133,18 +142,19 @@ def test_waiter_gives_up_and_stores_the_value(memcached, computed, monkeypatch, 
 
 
 @pytest.mark.parametrize(
-    'set_result, reason',
-    [
-        (False, 'memcached is unreachable'),
-        (Exception('Code: 3 Message: Too large.'), 'Code: 3 Message: Too large.'),
-    ],
+    'set_result',
+    [False, MemcachedException('Value too large', 3)],
 )
-def test_failed_set_removes_the_placeholder(memcached, computed, caplog, set_result, reason):
+def test_failed_set_removes_the_placeholder(memcached, computed, set_result):
     memcached.set_result = set_result
 
     assert cache.get_sumup([], ['sgn'], {}) == VALUE
     assert contents(memcached) == {}
-    assert 'Cannot cache the value: ' + reason in caplog.text
+
+    memcached.set_result = True
+    other = cache.get_key([], ['other'], {})
+    assert cache.get_sumup([], ['other'], {}) == VALUE
+    assert contents(memcached) == {other: VALUE}
 
 
 def test_waiter_failing_to_store_keeps_the_owners_value(memcached, monkeypatch):
@@ -248,6 +258,28 @@ def test_worker_exiting(memcached, monkeypatch, when):
     assert cache.get_sumup([], ['sgn'], {}) == VALUE
 
 
+def test_authentication_failure_pauses_cache_calls(computed, monkeypatch):
+    backend = Mock(spec=cache.Client)
+    for operation in (backend.add, backend.gets):
+        operation.side_effect = MemcachedException('Authentication refused', 0x20)
+    client = cache.OneThreadClient(backend)
+    monkeypatch.setattr(cache, '_CLIENT', client)
+
+    with client._executor:
+        assert cache.get_sumup([], ['sgn'], {}) == VALUE
+        drain_cache(client)
+        assert [call[0] for call in backend.mock_calls] == [
+            'add', 'disconnect_all', 'gets', 'disconnect_all',
+        ]
+
+        backend.reset_mock()
+        assert cache.get_sumup([], ['sgn'], {}) == VALUE
+        drain_cache(client)
+        assert backend.mock_calls == []
+
+    assert computed == [['sgn'], ['sgn']]
+
+
 def test_unreachable_memcached(memcached, computed, caplog):
     memcached.reachable = False
 
@@ -260,7 +292,8 @@ def test_unreachable_memcached(memcached, computed, caplog):
 
 def test_one_thread_client():
     class Client:
-        threads = set()
+        def __init__(self):
+            self.threads = set()
 
         def get(self, key):
             self.threads.add(threading.get_ident())
@@ -269,7 +302,11 @@ def test_one_thread_client():
         def delete(self, key):
             raise ValueError(key)
 
-    client = cache.OneThreadClient(Client())
+        def disconnect_all(self):
+            self.disconnected = threading.get_ident()
+
+    backend = Client()
+    client = cache.OneThreadClient(backend)
     callers = set()
     # Start all four calls from distinct request threads.
     barrier = threading.Barrier(4)
@@ -279,14 +316,13 @@ def test_one_thread_client():
         callers.add(threading.get_ident())
         return client.get(key)
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with client._executor, ThreadPoolExecutor(max_workers=4) as pool:
         assert list(pool.map(call, range(4))) == [0, 2, 4, 6]
+        assert client.delete(1) is False
 
     assert len(callers) == 4
-    assert len(Client.threads) == 1
-    assert not Client.threads & callers
-    with pytest.raises(ValueError):
-        client.delete(1)
+    assert backend.threads == {backend.disconnected}
+    assert backend.disconnected not in callers
 
 
 class StuckClient:
@@ -294,10 +330,12 @@ class StuckClient:
 
     def __init__(self):
         self.calls = []
+        self.started = threading.Event()
         self.released = threading.Event()
 
     def get(self, key):
         self.calls.append(('get', key))
+        self.started.set()
         self.released.wait()
         return 'value'
 
@@ -309,42 +347,69 @@ class StuckClient:
 @pytest.fixture
 def stuck(monkeypatch):
     monkeypatch.setattr(cache, 'CALL_TIMEOUT', 0.2)
-    monkeypatch.setattr(cache, 'SKIP_TIME', 0.3)
-    client = StuckClient()
-    yield client
-    client.released.set()
+    return StuckClient()
 
 
 def test_stuck_call_is_taken_as_unreachable(stuck):
     client = cache.OneThreadClient(stuck)
 
-    start = time.monotonic()
-    assert client.get('a') is None
-    # Calls during the skip period must not reach the client.
-    assert client.add('b', 0, time=1) is False
-    assert time.monotonic() - start < 0.4
-    assert stuck.calls == [('get', 'a')]
+    with client._executor:
+        try:
+            assert client.get('a') is None
+            assert client.add('b', 0) is None
+            assert stuck.calls == [('get', 'a')]
+        finally:
+            stuck.released.set()
 
-    stuck.released.set()
-    time.sleep(0.5)
-    # Calls resume after the skip period.
-    assert client.add('c', 0, time=1) is True
+        with patch.object(cache, 'time', wraps=time) as clock:
+            clock.monotonic.return_value = client._skip_until
+            assert client.add('c', 0) is True
     assert stuck.calls == [('get', 'a'), ('add', 'c')]
 
 
 def test_calls_queued_behind_a_stuck_one_are_dropped(stuck):
     client = cache.OneThreadClient(stuck)
-    first = threading.Thread(target=client.get, args=('a',))
-    first.start()
-    while not stuck.calls:
-        time.sleep(0.01)
-
-    # The queued add must be cancelled when its wait expires.
-    assert client.add('b', 0, time=1) is False
-    stuck.released.set()
-    first.join()
-    time.sleep(0.1)
+    with client._executor:
+        client._executor.submit(stuck.get, 'a')
+        try:
+            assert stuck.started.wait(timeout=5)
+            assert client.add('b', 0) is None
+        finally:
+            # End the pause before queued work could run to check cancellation.
+            client._skip_until = 0
+            stuck.released.set()
     assert stuck.calls == [('get', 'a')]
+
+
+def test_calls_queued_behind_a_connection_failure_are_dropped(monkeypatch):
+    monkeypatch.setattr(cache, 'CALL_TIMEOUT', 5)
+    started = threading.Event()
+    queued = threading.Event()
+
+    def fail_add(key, value):
+        started.set()
+        if queued.wait(timeout=2):
+            raise AuthenticationNotSupported('No supported SASL mechanism', 0)
+        return True
+
+    backend = Mock(spec=cache.Client)
+    backend.add.side_effect = fail_add
+    client = cache.OneThreadClient(backend)
+    submit = client._executor.submit
+
+    def submit_and_signal(*args, **kwargs):
+        future = submit(*args, **kwargs)
+        queued.set()
+        return future
+
+    with client._executor, ThreadPoolExecutor(max_workers=1) as requests:
+        first = requests.submit(client.add, 'a', 0)
+        assert started.wait(timeout=2)
+        with patch.object(client._executor, 'submit', submit_and_signal):
+            assert client.add('b', 0) is None
+        assert first.result(timeout=2) is False
+
+    backend.add.assert_called_once_with('a', 0)
 
 
 def test_calls_once_the_executor_is_shut_down():

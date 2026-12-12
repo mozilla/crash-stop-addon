@@ -3,7 +3,9 @@
 # You can obtain one at http://mozilla.org/MPL/2.0/.
 
 from bmemcached import Client
+from bmemcached.exceptions import AuthenticationNotSupported
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 import hashlib
 from itertools import chain
 import os
@@ -51,16 +53,18 @@ SOCKET_TIMEOUT = 0.5
 # Maximum wait per cache call, including queueing.
 CALL_TIMEOUT = 1
 
-# Skip cache calls for this many seconds after a call times out.
+# Pause cache calls after a timeout or connection failure.
 SKIP_TIME = 10
+
+# SASL failures and continuations, plus bmemcached's out-of-sync response code.
+CONNECTION_ERRORS = (0x08, 0x09, 0x20, 0x21, 0xFFFFFFFF)
 
 
 class OneThreadClient:
     """Reuse bmemcached's thread-local connections by calling from one thread.
 
-       Limit request waits, including queueing. After a timeout, skip cache
-       calls for SKIP_TIME and return cache-unavailable results.
-       Cleanup bypasses the skip period and runs after earlier calls.
+       Bound request waits, including queueing, and pause calls after a timeout
+       or connection failure. Cleanup runs in queue order during the pause.
     """
 
     def __init__(self, client):
@@ -70,42 +74,66 @@ class OneThreadClient:
         )
         self._skip_until = 0
 
-    def _call(self, unreachable, name, *args, **kwargs):
-        if time.monotonic() < self._skip_until:
-            return unreachable
+    def _skip(self, reason):
+        self._skip_until = time.monotonic() + SKIP_TIME
+        logger.warning('%s. Skipping memcached for %ss.', reason, SKIP_TIME)
 
-        method = getattr(self._client, name)
+    def _skipping(self):
+        return time.monotonic() < self._skip_until
+
+    def _failed(self, name, error):
+        reason = 'Memcached {} failed: {}'.format(name, error)
+        code = getattr(error, 'code', None)
+        if isinstance(error, AuthenticationNotSupported) or code in CONNECTION_ERRORS:
+            self._skip(reason)
+        else:
+            logger.warning(reason)
+        # A failed command can leave its socket open. Close it in its own thread.
+        with suppress(Exception):
+            self._client.disconnect_all()
+
+    def _run(self, name, fallback, args, kwargs):
+        if self._skipping():
+            return None
         try:
-            future = self._executor.submit(method, *args, **kwargs)
+            return getattr(self._client, name)(*args, **kwargs)
+        except Exception as error:
+            self._failed(name, error)
+            return fallback
+
+    def _call(self, name, *args, fallback=None, **kwargs):
+        """Return None for dropped calls and fallback for failed attempts."""
+        if self._skipping():
+            return None
+
+        try:
+            future = self._executor.submit(self._run, name, fallback, args, kwargs)
         except RuntimeError:
-            # Treat executor shutdown during worker exit as cache unavailability.
-            return unreachable
+            return None
 
         try:
             return future.result(timeout=CALL_TIMEOUT)
         except TimeoutError:
             # Cancel queued work; running calls may still complete.
-            future.cancel()
-            self._skip_until = time.monotonic() + SKIP_TIME
-            logger.warning(
-                'Memcached is not answering, skipping it for {}s.'.format(SKIP_TIME)
-            )
-            return unreachable
+            cancelled = future.cancel()
+            self._skip('Memcached is not answering')
+            return None if cancelled else fallback
 
     def add(self, *args, **kwargs):
-        return self._call(False, 'add', *args, **kwargs)
+        """Return None if the add was skipped or cancelled before running."""
+        return self._call('add', *args, fallback=False, **kwargs)
 
     def get(self, *args, **kwargs):
-        return self._call(None, 'get', *args, **kwargs)
+        return self._call('get', *args, **kwargs)
 
     def set(self, *args, **kwargs):
-        return self._call(False, 'set', *args, **kwargs)
+        return self._call('set', *args, **kwargs) or False
 
     def delete(self, *args, **kwargs):
-        return self._call(False, 'delete', *args, **kwargs)
+        return self._call('delete', *args, **kwargs) or False
 
     def flush_all(self, *args, **kwargs):
-        return self._call(False, 'flush_all', *args, **kwargs)
+        return self._call('flush_all', *args, **kwargs) or False
 
     def _delete_if(self, key, value):
         try:
@@ -113,16 +141,14 @@ class OneThreadClient:
             if found == value:
                 # Reject the delete if the entry changed after gets().
                 self._client.delete(key, cas)
-        except Exception as e:
-            logger.warning('Cannot delete the key: {}'.format(e))
+        except Exception as error:
+            self._failed('cleanup', error)
 
     def delete_if_later(self, key, value):
         """Queue a conditional delete after earlier calls, bypassing the skip period."""
-        try:
+        # During shutdown, leave the placeholder to expire.
+        with suppress(RuntimeError):
             self._executor.submit(self._delete_if, key, value)
-        except RuntimeError:
-            # During shutdown, leave the placeholder to expire.
-            pass
 
 
 _CLIENT = OneThreadClient(
@@ -171,16 +197,10 @@ def release(key, token):
 
 def store(key, token, value):
     """Cache the result; release our token if the write fails."""
-    try:
-        if get_client().set(
-            key, value, time=config.get_cache_time(), compress_level=9
-        ):
-            return
-        reason = 'memcached is unreachable'
-    except Exception as e:
-        reason = e
+    if get_client().set(key, value, time=config.get_cache_time(), compress_level=9):
+        return
 
-    logger.warning('Cannot cache the value: {}'.format(reason))
+    logger.warning('Cannot cache the value.')
     # Stop waiters polling our token after a failed write.
     release(key, token)
 
@@ -200,29 +220,34 @@ def get_sumup(hg_urls, signatures, extra):
     bcache = get_client()
     token = uuid.uuid4().hex
     deadline = time.monotonic() + MAX_WAIT
-    for _ in [0, 1]:
-        if bcache.add(key, token, time=LOCK_TIME):
+    add_attempted = False
+    for _ in range(2):
+        added = bcache.add(key, token, time=LOCK_TIME)
+        if added:
             return compute(key, token, hg_urls, signatures, extra)
-        else:
-            # The key may already exist, or the cache may be unavailable.
-            while time.monotonic() < deadline:
-                value = bcache.get(key)
-                if value is None:
-                    break
-                if value == token:
-                    # Recover an add whose acknowledgement was lost.
-                    return compute(key, token, hg_urls, signatures, extra)
-                if not isinstance(value, str):
-                    # Cached results are tuples; placeholders are strings.
-                    return value
-                time.sleep(0.1)
-            else:
-                logger.warning('Gave up waiting for the cached value.')
+        if added is None:
+            break
+        add_attempted = True
+        # The key may already exist, or the cache may be unavailable.
+        while time.monotonic() < deadline:
+            value = bcache.get(key)
+            if value is None:
+                break
+            if value == token:
+                # Recover an add whose acknowledgement was lost.
                 return compute(key, token, hg_urls, signatures, extra)
+            if not isinstance(value, str):
+                # Cached results are tuples; placeholders are strings.
+                return value
+            time.sleep(0.1)
+        else:
+            logger.warning('Gave up waiting for the cached value.')
+            return compute(key, token, hg_urls, signatures, extra)
 
-    # A timed-out add may still succeed; queue cleanup before computing uncached.
     logger.warning('Memcached is unreachable, computing without the cache.')
-    release(key, token)
+    if add_attempted:
+        # A timed-out add may still succeed, so queue cleanup behind it.
+        release(key, token)
     return get_value(hg_urls, signatures, extra)
 
 
